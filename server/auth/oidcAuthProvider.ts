@@ -2,9 +2,10 @@ import { webcrypto } from "crypto";
 import https from "node:https";
 import http from "node:http";
 import { H3Error } from "h3";
-import { AuthProvider, assertEmailVerified } from "./authProvider";
+import { AuthProvider, emailVerifiedClaim, testLoginWarning } from "./authProvider";
 import type { TestLoginResult } from "./authProvider";
 import { GroupClaimExtractor } from "./groupClaimExtractor";
+import { redirectState, type RedirectPurpose } from "./redirectState";
 import type { AuthEvent, OIDCProviderConfig } from "~/types/auth";
 
 function insecureFetch(input: string | URL | Request, init?: RequestInit): Promise<Response> {
@@ -114,7 +115,7 @@ export class OIDCAuthProvider extends AuthProvider {
     return this.cachedMetadata;
   }
 
-  async authenticate(event: AuthEvent, _credentials: any) {
+  async authenticate(event: AuthEvent, credentials?: { purpose?: RedirectPurpose }) {
     const client = await import("openid-client");
     const config = this.config;
 
@@ -125,7 +126,7 @@ export class OIDCAuthProvider extends AuthProvider {
     const codeVerifier = client.randomPKCECodeVerifier();
     const codeChallenge = await client.calculatePKCECodeChallenge(codeVerifier);
     // Full provider key encoded in state so the callback can dispatch without family-specific logic
-    const state = `oidc:${config.id}~${randomState}`;
+    const state = redirectState(`oidc:${config.id}`, randomState, credentials?.purpose);
 
     const scopeAdditions = this.extractor.buildScopeAdditions();
     const scope = ["openid", "profile", "email", ...scopeAdditions].join(" ");
@@ -206,11 +207,10 @@ export class OIDCAuthProvider extends AuthProvider {
     const email = String(idTokenClaims.email ?? "");
     const firstName = String(idTokenClaims.given_name || "Unknown");
     const lastName = String(idTokenClaims.family_name || "Unknown");
+    const name = typeof idTokenClaims.name === "string" ? idTokenClaims.name : null;
+    const emailVerified = emailVerifiedClaim(idTokenClaims);
 
-    if (!email) throw new Error("ID token is missing an email claim.");
-    assertEmailVerified(idTokenClaims, config.requireVerifiedEmail);
-
-    return { email, firstName, lastName, groups, userRoleId };
+    return { sub, email, emailVerified, firstName, lastName, name, groups, userRoleId };
   }
 
   async handleCallback(event: AuthEvent) {
@@ -221,21 +221,39 @@ export class OIDCAuthProvider extends AuthProvider {
       });
       throw error;
     });
-    const { email, firstName, lastName, userRoleId } = resolved;
+    const { sub, userRoleId, ...profile } = resolved;
 
     if ((config.groupMappings || "").length > 0 && !userRoleId) {
-      await this.auditRefusedLogin(event, "oidc", "not in a permitted group", email);
+      await this.auditRefusedLogin(event, "oidc", "not in a permitted group", profile.email);
       throw new H3Error("Unauthorized: You do not belong to any permitted groups.");
     }
 
-    return this.finalizeLogin(event, { email, firstName, lastName }, "oidc", userRoleId);
+    const login = {
+      kind: "oidc" as const,
+      providerUid: config.uid ?? "",
+      externalKey: sub,
+      grantedRoleId: userRoleId,
+      ...profile,
+    };
+    const { requireVerifiedEmail, createAccounts } = config;
+    return this.finalizeLogin(event, login, { requireVerifiedEmail, createAccounts });
   }
 
   async handleTestCallback(event: AuthEvent): Promise<TestLoginResult> {
     const config = this.config;
-    const { email, firstName, lastName, groups, userRoleId } = await this.resolveFromTokens(event);
+    const { email, emailVerified, firstName, lastName, groups, userRoleId } =
+      await this.resolveFromTokens(event);
     const denied = (config.groupMappings || "").length > 0 && userRoleId === null;
 
-    return { providerId: config.id, email, firstName, lastName, groups, userRoleId, denied };
+    return {
+      providerId: config.id,
+      email,
+      firstName,
+      lastName,
+      groups,
+      userRoleId,
+      denied,
+      warning: testLoginWarning({ email, emailVerified }, config.requireVerifiedEmail),
+    };
   }
 }

@@ -1,6 +1,13 @@
 import { H3Event, H3Error, getQuery } from "h3";
-import { AuthProvider, assertEmailVerified } from "./authProvider";
+import {
+  AuthProvider,
+  emailVerifiedClaim,
+  NO_VERIFIED_EMAIL_TEST_WARNING,
+  testLoginWarning,
+} from "./authProvider";
+import type { ExternalLoginProfile } from "./externalLogin";
 import type { TestLoginResult } from "./authProvider";
+import { redirectState, type RedirectPurpose } from "./redirectState";
 import type { OAuthProviderConfig, OAuthProviderType } from "~/types/auth";
 
 interface GroupMapping {
@@ -8,11 +15,10 @@ interface GroupMapping {
   userRoleId: number;
 }
 
-interface UserProfile {
-  email: string;
-  firstName: string;
-  lastName: string;
-}
+type UserProfile = Pick<
+  ExternalLoginProfile,
+  "externalKey" | "email" | "emailVerified" | "firstName" | "lastName" | "name"
+> & { email: string };
 
 export const KNOWN_PROVIDERS: Record<
   Exclude<OAuthProviderType, "custom">,
@@ -47,6 +53,8 @@ export const KNOWN_PROVIDERS: Record<
   },
 };
 
+const VERIFIED_ADDRESS_ONLY: OAuthProviderType[] = ["github", "bitbucket"];
+
 export const DEFAULT_CUSTOM_SCOPE = "openid profile email";
 
 export class OAuthAuthProvider extends AuthProvider {
@@ -67,7 +75,7 @@ export class OAuthAuthProvider extends AuthProvider {
     return Promise.resolve();
   }
 
-  authenticate(event: H3Event, _credentials: any): Promise<any> {
+  authenticate(event: H3Event, credentials?: { purpose?: RedirectPurpose }): Promise<any> {
     const { providerType, baseUrl, clientId, callback } = this.config;
 
     let authorizeUrl: string;
@@ -84,7 +92,7 @@ export class OAuthAuthProvider extends AuthProvider {
     }
 
     const randomState = generateRandomState();
-    const state = `oauth:${this.config.id}~${randomState}`;
+    const state = redirectState(`oauth:${this.config.id}`, randomState, credentials?.purpose);
 
     const params = new URLSearchParams({
       response_type: "code",
@@ -128,7 +136,6 @@ export class OAuthAuthProvider extends AuthProvider {
       const token = await this.exchangeToken(code, "post");
       const userInfo = await this.fetchUserInfo(this.config.userInfoUrl, token);
       profile = extractCustomProfile(userInfo);
-      assertEmailVerified(userInfo, this.config.requireVerifiedEmail);
       userGroups = extractClaimGroups(userInfo, this.config.groupClaimPath);
     }
 
@@ -150,7 +157,15 @@ export class OAuthAuthProvider extends AuthProvider {
       await this.auditRefusedLogin(event, "oauth", "not in a permitted group", profile.email);
       throw error;
     }
-    return this.finalizeLogin(event, profile, "oauth", userRoleId);
+    const login = {
+      kind: "oauth" as const,
+      providerUid: this.config.uid ?? "",
+      groups: userGroups,
+      grantedRoleId: userRoleId,
+      ...profile,
+    };
+    const { requireVerifiedEmail, createAccounts } = this.config;
+    return this.finalizeLogin(event, login, { requireVerifiedEmail, createAccounts });
   }
 
   async handleTestCallback(event: H3Event): Promise<TestLoginResult> {
@@ -165,6 +180,11 @@ export class OAuthAuthProvider extends AuthProvider {
       groups: userGroups,
       userRoleId,
       denied,
+      warning: oauthTestLoginWarning(
+        this.config.providerType,
+        profile,
+        this.config.requireVerifiedEmail,
+      ),
     };
   }
 
@@ -215,9 +235,14 @@ export class OAuthAuthProvider extends AuthProvider {
     // The public profile email is a display choice and need not be the primary address.
     const emailRes = await fetch(`${api}/user/emails`, { headers });
     const emails: any[] = emailRes.ok ? await emailRes.json() : [];
-    const email: string | undefined = emails.find((e) => e.primary && e.verified)?.email;
-    if (!email) throw new Error("Could not determine a verified email from GitHub.");
-    return { email, ...splitName(u.name || u.login) };
+    const email: string = emails.find((e) => e.primary && e.verified)?.email ?? "";
+    return {
+      externalKey: accountId(u.id, "GitHub"),
+      email,
+      emailVerified: email ? true : null,
+      name: u.name || null,
+      ...splitName(u.name || u.login),
+    };
   }
 
   private async fetchGitHubGroups(token: string, email: string): Promise<string[]> {
@@ -241,11 +266,13 @@ export class OAuthAuthProvider extends AuthProvider {
     const res = await fetch(`${api}/user`, { headers: bearerHeaders(token) });
     if (!res.ok) throw new Error("Failed to fetch GitLab user info.");
     const u = await res.json();
-    if (!u.email) throw new Error("GitLab user has no email address.");
-    if (this.config.requireVerifiedEmail && !u.confirmed_at) {
-      throw new Error("GitLab has not confirmed this user's email address.");
-    }
-    return { email: u.email, ...splitName(u.name || u.username) };
+    return {
+      externalKey: accountId(u.id, "GitLab"),
+      email: u.email ?? "",
+      emailVerified: Boolean(u.confirmed_at),
+      name: u.name || null,
+      ...splitName(u.name || u.username),
+    };
   }
 
   private async fetchGitLabGroups(token: string, email: string): Promise<string[]> {
@@ -269,9 +296,15 @@ export class OAuthAuthProvider extends AuthProvider {
     const emailRes = await fetch(`${api}/user/emails`, { headers });
     if (!emailRes.ok) throw new Error("Failed to fetch Bitbucket user emails.");
     const emailData = await emailRes.json();
-    const primary = emailData.values?.find((e: any) => e.is_primary && e.is_confirmed);
-    if (!primary?.email) throw new Error("Could not determine a verified email from Bitbucket.");
-    return { email: primary.email, ...splitName(u.display_name || u.username) };
+    const email: string =
+      emailData.values?.find((e: any) => e.is_primary && e.is_confirmed)?.email ?? "";
+    return {
+      externalKey: accountId(u.uuid, "Bitbucket"),
+      email,
+      emailVerified: email ? true : null,
+      name: u.display_name || null,
+      ...splitName(u.display_name || u.username),
+    };
   }
 
   private async fetchBitbucketGroups(token: string, email: string): Promise<string[]> {
@@ -389,9 +422,24 @@ function resolveRoleQuiet(userGroups: string[], mappings: GroupMapping[]): numbe
   return userRoleId;
 }
 
+function oauthTestLoginWarning(
+  providerType: OAuthProviderType,
+  profile: UserProfile,
+  requireVerifiedEmail: boolean,
+): string | undefined {
+  if (!profile.email && VERIFIED_ADDRESS_ONLY.includes(providerType)) {
+    return NO_VERIFIED_EMAIL_TEST_WARNING;
+  }
+  return testLoginWarning(profile, requireVerifiedEmail);
+}
+
+function accountId(id: unknown, provider: string): string {
+  if (typeof id === "number" || (typeof id === "string" && id)) return String(id);
+  throw new Error(`${provider} user info has no account id.`);
+}
+
 function extractCustomProfile(userInfo: any): UserProfile {
-  const email = userInfo.email;
-  if (!email) throw new Error("Custom OAuth user info does not contain an email field.");
+  const email = typeof userInfo.email === "string" ? userInfo.email : "";
   const firstName =
     userInfo.given_name || userInfo.first_name || (userInfo.name || "").split(" ")[0] || "Unknown";
   const lastName =
@@ -399,7 +447,14 @@ function extractCustomProfile(userInfo: any): UserProfile {
     userInfo.last_name ||
     (userInfo.name || "").split(" ").slice(1).join(" ") ||
     "Unknown";
-  return { email, firstName, lastName };
+  return {
+    externalKey: accountId(userInfo.sub ?? userInfo.id, "Custom OAuth"),
+    email,
+    emailVerified: emailVerifiedClaim(userInfo),
+    name: userInfo.name || null,
+    firstName,
+    lastName,
+  };
 }
 
 function extractClaimGroups(userInfo: any, claimPath: string): string[] {

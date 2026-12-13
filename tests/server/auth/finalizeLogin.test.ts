@@ -1,53 +1,32 @@
-import { rmSync } from "node:fs";
 import { afterAll, beforeAll, beforeEach, describe, expect, test, vi } from "vitest";
-import { DataTypes, Transaction, type Sequelize } from "sequelize";
-import { up as createAuditLog } from "../../../db/migrations/2026.12.02T00.00.00.AuditLog.js";
-import { AuthProvider } from "../../../server/auth/authProvider";
-import { auditLogger } from "../../../server/audit/auditLogger";
-import { AuditLog } from "../../../db/models/auditLog";
-import { Session } from "../../../db/models/session";
-import { User } from "../../../db/models/user";
+import { Transaction } from "sequelize";
+import { hashLocalSecret } from "../../../server/auth/localSecret";
+import { ADMIN, USER, authConfig, openIdentityDb, type IdentityDb } from "../helpers/identityDb";
 
-const db = await vi.hoisted(async () => {
-  const { Sequelize } = await import("sequelize");
-  const { mkdtempSync } = await import("node:fs");
-  const { tmpdir } = await import("node:os");
-  const { join } = await import("node:path");
-  const dir = mkdtempSync(join(tmpdir(), "tir-login-audit-"));
-  const oneConnectionLikeTheAppSqlitePool = { max: 1, min: 0, acquire: 2000, idle: 0 };
-  const sequelize = new Sequelize({
-    dialect: "sqlite",
-    storage: join(dir, "login.sqlite"),
-    logging: false,
-    pool: oneConnectionLikeTheAppSqlitePool,
-  });
-  const stampLikeTheAppHooks = (row: any) => {
-    row.lastUpdate ??= "2026-12-08T00:00:00.000Z";
-    row.creationDate ??= "2026-12-08T00:00:00.000Z";
-  };
-  sequelize.addHook("beforeValidate", stampLikeTheAppHooks);
-  (globalThis as any).sequelize = sequelize;
-  (globalThis as any).logger = { info: () => undefined, warning: () => undefined };
-  return { dir, sequelize: sequelize as Sequelize };
+type Profile = import("../../../server/auth/externalLogin").ExternalLoginProfile;
+type AuthProviderModule = typeof import("../../../server/auth/authProvider");
+type LoginPolicy = import("../../../server/auth/authProvider").LoginPolicy;
+
+const generalLog = vi.hoisted(() => {
+  const logger = { info: vi.fn(), warning: vi.fn(), error: vi.fn(), debug: vi.fn() };
+  Object.assign(globalThis, { logger });
+  return logger;
 });
-
 const settings = vi.hoisted(() => ({
   failurePolicy: "strict",
   trustedProxyDepth: 0,
   problems: [],
 }));
+const stored = vi.hoisted(() => ({ config: {} as Record<string, unknown> }));
 
-vi.mock("~/db/models", async () => ({
-  AuditLog: (await import("../../../db/models/auditLog")).AuditLog,
-  Session: (await import("../../../db/models/session")).Session,
-  User: (await import("../../../db/models/user")).User,
-  UserRole: {},
-}));
 vi.mock("../../../server/audit/settings", () => ({ auditSettings: () => settings }));
 vi.mock("~/server/utils/config/authConfig", () => ({
-  loadAuthConfig: () => Promise.resolve({}),
-  availableMethods: () => ({ local: true, ldap: true, oidc: true, oauth: true }),
+  loadAuthConfig: () => Promise.resolve(stored.config),
 }));
+vi.mock("../../../server/auth/lockoutGuardLock", async (original) => {
+  const actual = await original<typeof import("../../../server/auth/lockoutGuardLock")>();
+  return { withLockoutGuardLock: vi.fn(actual.withLockoutGuardLock) };
+});
 vi.mock("h3", async (original) => ({
   ...(await original<typeof import("h3")>()),
   setCookie: vi.fn(),
@@ -55,22 +34,60 @@ vi.mock("h3", async (original) => ({
 
 const { setCookie } = await import("h3");
 
-const ADMIN = 1;
-const USER = 2;
+const LDAP = { kind: "ldap" as const, uid: "uid-ldap" };
 const LIBRARY_MANAGER = 3;
+const FRY = "fry@planetexpress.com";
+const HERMES = "hermes@planetexpress.com";
+const DN = "uid=fry,ou=people,dc=planetexpress";
+const ON_POSTGRES = Boolean(process.env.IDENTITY_TEST_POSTGRES_URL);
 
-class TestProvider extends AuthProvider {
-  init = () => Promise.resolve();
-  authenticate = () => Promise.resolve(null);
-  signIn(email: string, mappedRoleId: number | null) {
-    return this.finalizeLogin(
-      request(),
-      { email, firstName: "Philip", lastName: "Fry" },
-      "ldap",
-      mappedRoleId,
-    );
+let db: IdentityDb;
+let authProvider: AuthProviderModule;
+let auditLogger: typeof import("../../../server/audit/auditLogger").auditLogger;
+let withLockoutGuardLock: typeof import("../../../server/auth/lockoutGuardLock").withLockoutGuardLock;
+let provider: {
+  signIn: (
+    fields?: Partial<Profile>,
+    policy?: Partial<LoginPolicy>,
+  ) => Promise<{ sessionId: string; user: any }>;
+};
+
+beforeAll(async () => {
+  db = await openIdentityDb();
+  await db.addAuditAndSessionTables();
+  await db.addConnectTables();
+  authProvider = await import("../../../server/auth/authProvider");
+  ({ auditLogger } = await import("../../../server/audit/auditLogger"));
+  ({ withLockoutGuardLock } = await import("../../../server/auth/lockoutGuardLock"));
+
+  class TestProvider extends authProvider.AuthProvider {
+    init = () => Promise.resolve();
+    authenticate = () => Promise.resolve(null);
+    signIn(fields: Partial<Profile> = {}, policy: Partial<LoginPolicy> = {}) {
+      return this.finalizeLogin(request(), ldapLogin(fields), {
+        requireVerifiedEmail: false,
+        createAccounts: true,
+        ...policy,
+      });
+    }
   }
-}
+  provider = new TestProvider();
+});
+
+beforeEach(async () => {
+  vi.restoreAllMocks();
+  vi.mocked(setCookie).mockClear();
+  vi.mocked(withLockoutGuardLock).mockClear();
+  Object.values(generalLog).forEach((line) => line.mockClear());
+  vi.spyOn(auditLogger, "info").mockImplementation(() => auditLogger);
+  vi.spyOn(auditLogger, "error").mockImplementation(() => auditLogger);
+  settings.failurePolicy = "strict";
+  stored.config = authConfig([LDAP]) as Record<string, unknown>;
+  await db.clearAuditAndSessions();
+  await db.clear();
+});
+
+afterAll(() => db.close());
 
 function request() {
   return {
@@ -79,93 +96,291 @@ function request() {
   } as any;
 }
 
-const provider = new TestProvider();
-const account = (email: string, UserRoleId: number, extra: Record<string, unknown> = {}) =>
-  User.create({
-    email,
-    firstName: "A",
-    lastName: "B",
-    UserRoleId,
-    creationMethod: "ldap",
-    ...extra,
-  } as any);
-const entries = async () =>
-  (await AuditLog.findAll({ order: [["id", "ASC"]] })).map((entry) => entry.get({ plain: true }));
-const roleOf = async (email: string) => (await User.findOne({ where: { email } }))?.UserRoleId;
+const ldapLogin = (fields: Partial<Profile> = {}): Profile => ({
+  kind: "ldap",
+  providerUid: LDAP.uid,
+  externalKey: DN,
+  email: [FRY],
+  firstName: "Philip",
+  lastName: "Fry",
+  groups: [],
+  grantedRoleId: null,
+  ...fields,
+});
+
+const knownAccount = async (email: string, UserRoleId: number, externalKey = DN) => {
+  const user = await db.addUser({ email, UserRoleId });
+  await db.Identity.create({ UserId: user.id, kind: "ldap", providerUid: LDAP.uid, externalKey });
+  return user;
+};
+const withLocalPassword = (user: { id: number }) =>
+  db.Identity.create({
+    UserId: user.id,
+    kind: "local",
+    secret: hashLocalSecret("Correct-Horse-1!", "pepper"),
+  });
+const placeholderFor = (user: { id: number; email: string }) =>
+  db.Identity.create({
+    UserId: user.id,
+    kind: "ldap",
+    placeholder: true,
+    placeholderEmail: user.email,
+    pinnedProviderUids: [LDAP.uid],
+  });
+
+const EARLIER = "2026-12-01T00:00:00.000Z";
+const lastSignedInAt = (lastLogin: string) =>
+  db.Identity.update({ lastLogin }, { where: { externalKey: DN } });
+const lastLogin = async () =>
+  (await db.Identity.findOne({ where: { externalKey: DN }, rejectOnEmpty: true })).lastLogin;
+const actions = async () =>
+  (await db.auditEntries()).map((entry) => `${entry.action} ${entry.outcome}`);
+const roleOf = async (email: string) => (await db.User.findOne({ where: { email } }))?.UserRoleId;
+const sessions = () => db.Session.count();
 const entryCannotBeWritten = () =>
-  vi.spyOn(AuditLog, "create").mockRejectedValue(new Error("disk full"));
+  vi.spyOn(db.AuditLog, "create").mockRejectedValue(new Error("disk full"));
+const streamed = (fields: Record<string, unknown>) =>
+  expect(auditLogger.info).toHaveBeenCalledWith(expect.objectContaining(fields));
 
-beforeAll(async () => {
-  const UserRole = db.sequelize.define("UserRole", { name: DataTypes.TEXT }, { timestamps: false });
-  User.belongsTo(UserRole);
-  Session.belongsTo(User);
-  await createAuditLog({ context: db.sequelize });
-  await db.sequelize.sync();
-  await UserRole.bulkCreate([{ name: "Admin" }, { name: "User" }, { name: "Library Manager" }]);
-});
+describe("a first external login that matches nothing", () => {
+  test("creates the account with one bound Identity as a system event, with the login entry and the session", async () => {
+    const { user } = await provider.signIn({ grantedRoleId: USER });
 
-beforeEach(async () => {
-  vi.restoreAllMocks();
-  vi.mocked(setCookie).mockClear();
-  vi.spyOn(auditLogger, "info").mockImplementation(() => auditLogger);
-  vi.spyOn(auditLogger, "error").mockImplementation(() => auditLogger);
-  settings.failurePolicy = "strict";
-  await db.sequelize.query(`DELETE FROM "AuditLogs"`);
-  await Session.destroy({ where: {} });
-  await User.destroy({ where: {} });
-});
-
-afterAll(async () => {
-  await db.sequelize.close();
-  rmSync(db.dir, { recursive: true, force: true });
-});
-
-describe("a first external login", () => {
-  test("creates the account as a system event, with the login entry and the session", async () => {
-    const { user } = await provider.signIn("fry@planetexpress.com", USER);
-
-    expect(await entries()).toMatchObject([
+    const identities = await db.Identity.findAll({ where: { UserId: user.id } });
+    expect(identities).toMatchObject([
+      { kind: "ldap", providerUid: LDAP.uid, externalKey: DN, placeholder: false },
+    ]);
+    expect(await db.auditEntries()).toMatchObject([
       {
         action: "user.create",
         outcome: "success",
         actorUserId: null,
         sourceIp: null,
         targetUserId: user.id,
-        targetLabel: "fry@planetexpress.com",
-        detail: { UserRoleId: USER, creationMethod: "ldap", appliedBy: "first external login" },
+        targetLabel: FRY,
+        detail: {
+          UserRoleId: USER,
+          identity: { id: identities[0]!.id, kind: "ldap", providerUid: LDAP.uid, externalKey: DN },
+          appliedBy: "first external login",
+        },
       },
       { action: "auth.login", outcome: "success", actorUserId: user.id, actorAuthMethod: "ldap" },
     ]);
-    expect(await Session.count({ where: { UserId: user.id } })).toBe(1);
+    expect(await sessions()).toBe(1);
     expect(setCookie).toHaveBeenCalledTimes(1);
   });
 
   test.each(["strict", "available"])(
-    "under %s is refused, and leaves no account and no session, when an entry cannot be written",
+    "under %s is refused, and leaves no account, no Identity and no session, when an entry cannot be written",
     async (policy) => {
       settings.failurePolicy = policy;
       entryCannotBeWritten();
 
-      await expect(provider.signIn("fry@planetexpress.com", USER)).rejects.toMatchObject({
-        statusCode: 503,
-      });
+      await expect(provider.signIn()).rejects.toMatchObject({ statusCode: 503 });
 
-      expect(await User.count()).toBe(0);
-      expect(await Session.count()).toBe(0);
+      expect(await db.User.count()).toBe(0);
+      expect(await db.Identity.count()).toBe(0);
+      expect(await sessions()).toBe(0);
       expect(setCookie).not.toHaveBeenCalled();
     },
   );
 });
 
+describe("a provider with its create-accounts switch off", () => {
+  const switchedOff = { createAccounts: false };
+
+  test("refuses a first login that matches nothing and creates no account", async () => {
+    await expect(provider.signIn({}, switchedOff)).rejects.toThrow(
+      "No account exists for this login. Ask an administrator to create one.",
+    );
+
+    expect(await db.User.count()).toBe(0);
+    expect(await db.Identity.count()).toBe(0);
+    expect(await sessions()).toBe(0);
+    streamed({ detail: { authMethod: "ldap", reason: "account creation off" } });
+  });
+
+  test("still binds an unbound placeholder", async () => {
+    const fry = await db.addUser({ email: FRY });
+    await placeholderFor(fry);
+
+    const { user } = await provider.signIn({}, switchedOff);
+
+    expect(user.id).toBe(fry.id);
+    expect(await actions()).toEqual(["identity.bind success", "auth.login success"]);
+  });
+
+  test("still signs in a known login", async () => {
+    const fry = await knownAccount(FRY, USER);
+
+    const { user } = await provider.signIn({}, switchedOff);
+
+    expect(user.id).toBe(fry.id);
+  });
+
+  test("still asks to connect a login whose address is an existing account's email", async () => {
+    await db.addUser({ email: FRY });
+
+    await expect(provider.signIn({}, switchedOff)).rejects.toThrow(
+      authProvider.CONNECT_REQUIRED_REFUSAL,
+    );
+
+    expect(await db.User.count()).toBe(1);
+  });
+});
+
+describe("a login whose address the provider reports unverified, with the setting on", () => {
+  const unverified = { emailVerified: false };
+  const settingOn = { requireVerifiedEmail: true };
+
+  test("signs in when its key is already known", async () => {
+    const fry = await knownAccount(FRY, USER);
+
+    const { user } = await provider.signIn(unverified, settingOn);
+
+    expect(user.id).toBe(fry.id);
+  });
+
+  test("that matches nobody is refused and creates no account, with the create switch on", async () => {
+    await expect(provider.signIn(unverified, settingOn)).rejects.toThrow(
+      "The sign-in provider has not verified this email address. Verify it with the provider and sign in again.",
+    );
+
+    expect(await db.User.count()).toBe(0);
+    expect(await db.Identity.count()).toBe(0);
+    streamed({ detail: { authMethod: "ldap", reason: "address unverified" } });
+  });
+
+  test("whose address is an existing account's email asks to connect", async () => {
+    await db.addUser({ email: FRY });
+
+    await expect(provider.signIn(unverified, settingOn)).rejects.toThrow(
+      authProvider.CONNECT_REQUIRED_REFUSAL,
+    );
+  });
+
+  test("never binds a placeholder", async () => {
+    const fry = await db.addUser({ email: FRY });
+    await placeholderFor(fry);
+
+    await expect(provider.signIn(unverified, settingOn)).rejects.toThrow(
+      authProvider.CONNECT_REQUIRED_REFUSAL,
+    );
+
+    expect(await db.Identity.count({ where: { externalKey: DN } })).toBe(0);
+  });
+});
+
+describe("a first external login that binds a placeholder", () => {
+  test("writes the bind as a system event on the account, with the login entry and the session", async () => {
+    const fry = await db.addUser({ email: FRY });
+    const placeholder = await placeholderFor(fry);
+
+    const { user } = await provider.signIn();
+
+    expect(user.id).toBe(fry.id);
+    expect(await db.auditEntries()).toMatchObject([
+      {
+        action: "identity.bind",
+        outcome: "success",
+        actorUserId: null,
+        targetType: "Identity",
+        targetId: String(placeholder.id),
+        targetUserId: fry.id,
+        detail: { kind: "ldap", providerUid: LDAP.uid, externalKey: DN, placeholderEmail: FRY },
+      },
+      { action: "auth.login", outcome: "success", actorUserId: fry.id },
+    ]);
+    expect(await sessions()).toBe(1);
+  });
+
+  test("under available is refused, and leaves the placeholder unbound, when an entry cannot be written", async () => {
+    settings.failurePolicy = "available";
+    const fry = await db.addUser({ email: FRY });
+    const placeholder = await placeholderFor(fry);
+    entryCannotBeWritten();
+
+    await expect(provider.signIn()).rejects.toMatchObject({ statusCode: 503 });
+
+    await placeholder.reload();
+    expect(placeholder.externalKey).toBeNull();
+    expect(await sessions()).toBe(0);
+  });
+
+  test("binds under the lockout guard lock even when the grant cannot lower a role", async () => {
+    const fry = await db.addUser({ email: FRY });
+    const placeholder = await placeholderFor(fry);
+    const lock = vi.mocked(withLockoutGuardLock);
+    const realLock = lock.getMockImplementation()!;
+    let locked = false;
+    lock.mockImplementationOnce(async (change) => {
+      locked = true;
+      try {
+        return await realLock(change);
+      } finally {
+        locked = false;
+      }
+    });
+    const update = db.Identity.update.bind(db.Identity);
+    const bindsUnderLock: boolean[] = [];
+    vi.spyOn(db.Identity, "update").mockImplementation((...args: Parameters<typeof update>) => {
+      if ("externalKey" in args[0]) bindsUnderLock.push(locked);
+      return update(...args);
+    });
+
+    await provider.signIn({ grantedRoleId: ADMIN });
+
+    expect(bindsUnderLock).toEqual([true]);
+    await placeholder.reload();
+    expect(placeholder.externalKey).toBe(DN);
+    expect(await sessions()).toBe(1);
+  });
+
+  test("is refused, and leaves the placeholder unbound, when its provider was turned off while the login ran", async () => {
+    const fry = await db.addUser({ email: FRY });
+    const placeholder = await placeholderFor(fry);
+    const lock = vi.mocked(withLockoutGuardLock);
+    const realLock = lock.getMockImplementation()!;
+    lock.mockImplementationOnce((change) => {
+      stored.config = authConfig([{ ...LDAP, enable: false }]) as Record<string, unknown>;
+      return realLock(change);
+    });
+
+    await expect(provider.signIn()).rejects.toThrow("sign-in provider is turned off");
+
+    await placeholder.reload();
+    expect(placeholder.externalKey).toBeNull();
+    expect(await sessions()).toBe(0);
+    expect(await db.auditEntries()).toEqual([]);
+    streamed({
+      action: "auth.login",
+      outcome: "denied",
+      detail: { authMethod: "ldap", reason: "provider disabled" },
+    });
+  });
+
+  test("is refused with a retry message when another login bound it first", async () => {
+    const fry = await db.addUser({ email: FRY });
+    await placeholderFor(fry);
+    vi.spyOn(db.Identity, "update").mockResolvedValueOnce([0] as any);
+
+    await expect(provider.signIn()).rejects.toThrow(authProvider.BIND_RACE_REFUSAL);
+
+    expect(await db.auditEntries()).toEqual([]);
+    expect(await sessions()).toBe(0);
+    streamed({ action: "auth.login", outcome: "denied", stored: false });
+  });
+});
+
 describe("a login whose group mappings grant another role", () => {
   test("changes the role as a system event, with the old and new role", async () => {
-    const fry = await account("fry@planetexpress.com", USER);
+    const fry = await knownAccount(FRY, USER);
 
-    const { user } = await provider.signIn("fry@planetexpress.com", ADMIN);
+    const { user } = await provider.signIn({ grantedRoleId: ADMIN });
 
     expect(user.UserRoleId).toBe(ADMIN);
-    expect(await roleOf("fry@planetexpress.com")).toBe(ADMIN);
-    expect(await entries()).toMatchObject([
+    expect(await roleOf(FRY)).toBe(ADMIN);
+    expect(await db.auditEntries()).toMatchObject([
       {
         action: "user.role.change",
         outcome: "success",
@@ -185,128 +400,34 @@ describe("a login whose group mappings grant another role", () => {
     "under %s is refused, and saves neither the role nor a session, when an entry cannot be written",
     async (policy) => {
       settings.failurePolicy = policy;
-      await account("fry@planetexpress.com", USER);
+      await knownAccount(FRY, USER);
       entryCannotBeWritten();
 
-      await expect(provider.signIn("fry@planetexpress.com", ADMIN)).rejects.toMatchObject({
+      await expect(provider.signIn({ grantedRoleId: ADMIN })).rejects.toMatchObject({
         statusCode: 503,
       });
 
-      expect(await roleOf("fry@planetexpress.com")).toBe(USER);
-      expect(await Session.count()).toBe(0);
+      expect(await roleOf(FRY)).toBe(USER);
+      expect(await sessions()).toBe(0);
       expect(setCookie).not.toHaveBeenCalled();
     },
   );
 
   test("rolls the role and its entry back when the session cannot be saved", async () => {
-    await account("fry@planetexpress.com", USER);
-    vi.spyOn(Session, "create").mockRejectedValueOnce(new Error("disk full"));
+    await knownAccount(FRY, USER);
+    vi.spyOn(db.Session, "create").mockRejectedValueOnce(new Error("disk full"));
 
-    await expect(provider.signIn("fry@planetexpress.com", ADMIN)).rejects.toThrow("disk full");
+    await expect(provider.signIn({ grantedRoleId: ADMIN })).rejects.toThrow("disk full");
 
-    expect(await roleOf("fry@planetexpress.com")).toBe(USER);
-    expect(await entries()).toEqual([]);
+    expect(await roleOf(FRY)).toBe(USER);
+    expect(await db.auditEntries()).toEqual([]);
   });
 
-  test("keeps the last Admin's role, leaves a denied entry and still signs in", async () => {
-    const hermes = await account("hermes@planetexpress.com", ADMIN);
-
-    await provider.signIn("hermes@planetexpress.com", USER);
-
-    expect(await roleOf("hermes@planetexpress.com")).toBe(ADMIN);
-    expect(await entries()).toMatchObject([
-      {
-        action: "user.role.change",
-        outcome: "denied",
-        actorUserId: null,
-        targetUserId: hermes.id,
-        detail: { from: { UserRoleId: ADMIN }, to: { UserRoleId: USER }, reason: "lockout guard" },
-      },
-      { action: "auth.login", outcome: "success", actorUserId: hermes.id },
-    ]);
-  });
-
-  test("keeps the role of an account that became the last Admin after the login read it", async () => {
-    const readBeforeThePromotion = await account("hermes@planetexpress.com", LIBRARY_MANAGER);
-    await User.update({ UserRoleId: ADMIN }, { where: { id: readBeforeThePromotion.id } });
-    vi.spyOn(User, "findOne").mockResolvedValueOnce(readBeforeThePromotion);
-
-    await provider.signIn("hermes@planetexpress.com", USER);
-
-    expect(await roleOf("hermes@planetexpress.com")).toBe(ADMIN);
-    expect((await entries()).map((entry) => `${entry.action} ${entry.outcome}`)).toEqual([
-      "user.role.change denied",
-      "auth.login success",
-    ]);
-  });
-
-  test("follows the failure policy when the account got the mapped role after the login read it", async () => {
-    settings.failurePolicy = "available";
-    const readBeforeTheChange = await account("fry@planetexpress.com", USER);
-    await User.update({ UserRoleId: ADMIN }, { where: { id: readBeforeTheChange.id } });
-    vi.spyOn(User, "findOne").mockResolvedValueOnce(readBeforeTheChange);
-    entryCannotBeWritten();
-
-    await provider.signIn("fry@planetexpress.com", ADMIN);
-
-    expect(await Session.count({ where: { UserId: readBeforeTheChange.id } })).toBe(1);
-  });
-
-  test("lowers an Admin when another Admin can still sign in", async () => {
-    await account("professor@planetexpress.com", ADMIN);
-    await account("hermes@planetexpress.com", ADMIN);
-
-    await provider.signIn("hermes@planetexpress.com", USER);
-
-    expect(await roleOf("hermes@planetexpress.com")).toBe(USER);
-    expect((await entries()).map((entry) => `${entry.action} ${entry.outcome}`)).toEqual([
-      "user.role.change success",
-      "auth.login success",
-    ]);
-  });
-});
-
-describe("a login that applies no audited change", () => {
-  test("under available proceeds when its entry cannot be written", async () => {
-    settings.failurePolicy = "available";
-    const fry = await account("fry@planetexpress.com", USER);
-    entryCannotBeWritten();
-
-    await provider.signIn("fry@planetexpress.com", USER);
-
-    expect(await Session.count({ where: { UserId: fry.id } })).toBe(1);
-    expect(setCookie).toHaveBeenCalledTimes(1);
-  });
-
-  test("under strict is refused when its entry cannot be written", async () => {
-    await account("fry@planetexpress.com", USER);
-    entryCannotBeWritten();
-
-    await expect(provider.signIn("fry@planetexpress.com", USER)).rejects.toMatchObject({
-      statusCode: 503,
-    });
-
-    expect(await Session.count()).toBe(0);
-  });
-
-  test("writes only the login entry", async () => {
-    await account("fry@planetexpress.com", USER);
-
-    await provider.signIn("fry@planetexpress.com", null);
-
-    expect((await entries()).map((entry) => entry.action)).toEqual(["auth.login"]);
-  });
-});
-
-describe("a login that only removes the local password", () => {
-  const LOCAL_PASSWORD = { password: "hash", salt: "salt" };
-  const passwordOf = async (email: string) => (await User.findOne({ where: { email } }))?.password;
-
-  test("removes it with the login entry and the session, and sets the cookie after the commit", async () => {
-    const fry = await account("fry@planetexpress.com", USER, LOCAL_PASSWORD);
+  test("sets the cookie only after the change committed", async () => {
+    await knownAccount(FRY, USER);
     const realCommit = Transaction.prototype.commit;
     let committed = false;
-    const commit = vi.spyOn(Transaction.prototype, "commit").mockImplementationOnce(async function (
+    vi.spyOn(Transaction.prototype, "commit").mockImplementation(async function (
       this: Transaction,
     ) {
       await realCommit.call(this);
@@ -317,143 +438,318 @@ describe("a login that only removes the local password", () => {
       committedWhenCookieSet = committed;
     });
 
-    const { user } = await provider.signIn("fry@planetexpress.com", USER);
+    await provider.signIn({ grantedRoleId: ADMIN });
 
-    expect(user.password).toBeNull();
-    expect(await passwordOf("fry@planetexpress.com")).toBeNull();
-    expect((await entries()).map((entry) => entry.action)).toEqual(["auth.login"]);
-    expect(await Session.count({ where: { UserId: fry.id } })).toBe(1);
-    expect(commit).toHaveBeenCalledTimes(1);
-    expect(setCookie).toHaveBeenCalledTimes(1);
     expect(committedWhenCookieSet).toBe(true);
   });
 
-  test.each(["strict", "available"])(
-    "under %s is refused, and keeps the password and saves no session, when its entry cannot be written",
-    async (policy) => {
-      settings.failurePolicy = policy;
-      await account("fry@planetexpress.com", USER, LOCAL_PASSWORD);
-      const rollback = vi.spyOn(Transaction.prototype, "rollback");
-      entryCannotBeWritten();
+  test("keeps the last Admin's role, leaves a denied entry and a warning, and still signs in", async () => {
+    const hermes = await knownAccount(HERMES, ADMIN);
 
-      await expect(provider.signIn("fry@planetexpress.com", USER)).rejects.toMatchObject({
-        statusCode: 503,
-      });
+    await provider.signIn({ grantedRoleId: USER });
 
-      expect(await passwordOf("fry@planetexpress.com")).toBe("hash");
-      expect(rollback).toHaveBeenCalledTimes(1);
-      expect(await Session.count()).toBe(0);
-      expect(setCookie).not.toHaveBeenCalled();
-    },
-  );
-
-  test("keeps the last Admin's role and still removes the password with the session", async () => {
-    await account("hermes@planetexpress.com", ADMIN, LOCAL_PASSWORD);
-
-    await provider.signIn("hermes@planetexpress.com", USER);
-
-    expect(await roleOf("hermes@planetexpress.com")).toBe(ADMIN);
-    expect(await passwordOf("hermes@planetexpress.com")).toBeNull();
-    expect((await entries()).map((entry) => `${entry.action} ${entry.outcome}`)).toEqual([
-      "user.role.change denied",
-      "auth.login success",
+    expect(await roleOf(HERMES)).toBe(ADMIN);
+    expect(await db.auditEntries()).toMatchObject([
+      { action: "auth.login", outcome: "success", actorUserId: hermes.id },
+      {
+        action: "user.role.change",
+        outcome: "denied",
+        actorUserId: null,
+        targetUserId: hermes.id,
+        detail: {
+          from: { UserRoleId: ADMIN },
+          to: { UserRoleId: USER },
+          appliedBy: "ldap group mappings",
+          reason: "lockout guard",
+        },
+      },
     ]);
+    expect(generalLog.warning).toHaveBeenCalledWith(
+      expect.objectContaining({ message: expect.stringContaining(HERMES) }),
+    );
+    expect(await sessions()).toBe(1);
   });
 
-  test("refuses a login to an account moved to another method after the login read it, and keeps its password", async () => {
-    const readBeforeTheMove = await account("fry@planetexpress.com", USER, LOCAL_PASSWORD);
-    await User.update({ creationMethod: "local", password: "new-hash", salt: "new-salt" } as any, {
-      where: { id: readBeforeTheMove.id },
+  test("lowers an Admin when another Admin can still sign in", async () => {
+    await withLocalPassword(
+      await db.addUser({ email: "professor@planetexpress.com", UserRoleId: ADMIN }),
+    );
+    await knownAccount(HERMES, ADMIN);
+
+    await provider.signIn({ grantedRoleId: USER });
+
+    expect(await roleOf(HERMES)).toBe(USER);
+    expect(await actions()).toEqual(["user.role.change success", "auth.login success"]);
+  });
+
+  test("takes the lockout guard lock only when the grant can lower a role", async () => {
+    await knownAccount(FRY, LIBRARY_MANAGER);
+
+    await provider.signIn({ grantedRoleId: ADMIN });
+    expect(withLockoutGuardLock).not.toHaveBeenCalled();
+
+    await provider.signIn({ grantedRoleId: USER });
+    expect(withLockoutGuardLock).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("a login whose key resolves and that applies no audited change", () => {
+  test("writes only the login entry", async () => {
+    await knownAccount(FRY, USER);
+
+    await provider.signIn();
+
+    expect(await actions()).toEqual(["auth.login success"]);
+    expect(setCookie).toHaveBeenCalledTimes(1);
+  });
+
+  test("under available proceeds, and records the login time, when its entry cannot be written", async () => {
+    settings.failurePolicy = "available";
+    const fry = await knownAccount(FRY, USER);
+    await lastSignedInAt(EARLIER);
+    entryCannotBeWritten();
+
+    await provider.signIn();
+
+    expect(await db.Session.count({ where: { UserId: fry.id } })).toBe(1);
+    expect(setCookie).toHaveBeenCalledTimes(1);
+    expect(await lastLogin()).not.toBe(EARLIER);
+  });
+
+  test("under strict is refused, and keeps the previous login time, when its entry cannot be written", async () => {
+    await knownAccount(FRY, USER);
+    await lastSignedInAt(EARLIER);
+    entryCannotBeWritten();
+
+    await expect(provider.signIn()).rejects.toMatchObject({ statusCode: 503 });
+
+    expect(await sessions()).toBe(0);
+    expect(await lastLogin()).toBe(EARLIER);
+  });
+
+  test("keeps the previous login time when the session cannot be saved", async () => {
+    await knownAccount(FRY, USER);
+    await lastSignedInAt(EARLIER);
+    vi.spyOn(db.Session, "create").mockRejectedValueOnce(new Error("disk full"));
+
+    await expect(provider.signIn()).rejects.toThrow("disk full");
+
+    expect(await lastLogin()).toBe(EARLIER);
+    expect(await db.auditEntries()).toEqual([]);
+  });
+
+  test("signs in with no email in the profile", async () => {
+    const fry = await knownAccount(FRY, USER);
+
+    const { user } = await provider.signIn({ email: [] });
+
+    expect(user.id).toBe(fry.id);
+  });
+});
+
+describe("a refused external login", () => {
+  test("whose address is an existing account's email asks to connect, on the stream only", async () => {
+    const fry = await db.addUser({ email: FRY });
+    const before = await db.Identity.count();
+
+    await expect(provider.signIn()).rejects.toThrow(authProvider.CONNECT_REQUIRED_REFUSAL);
+
+    expect(await db.Identity.count()).toBe(before);
+    expect(await db.auditEntries()).toEqual([]);
+    expect(await sessions()).toBe(0);
+    streamed({
+      action: "auth.login",
+      outcome: "denied",
+      targetUserId: fry.id,
+      targetLabel: FRY,
+      detail: { authMethod: "ldap", reason: "login must be connected" },
+      stored: false,
     });
-    vi.spyOn(User, "findOne").mockResolvedValueOnce(readBeforeTheMove);
+  });
 
-    await expect(provider.signIn("fry@planetexpress.com", USER)).rejects.toThrow("signs in with");
+  test("whose profile has no email address and whose key is unknown is rejected on the stream only", async () => {
+    await expect(provider.signIn({ email: [] })).rejects.toThrow("no email address");
 
-    expect(await passwordOf("fry@planetexpress.com")).toBe("new-hash");
-    expect(await Session.count()).toBe(0);
+    expect(await db.User.count()).toBe(0);
+    expect(await db.auditEntries()).toEqual([]);
+    streamed({
+      action: "auth.login",
+      outcome: "denied",
+      detail: { authMethod: "ldap", reason: "profile has no email address" },
+    });
+  });
+
+  test("whose address two accounts' placeholders hold is rejected", async () => {
+    for (const email of ["a@planetexpress.com", "b@planetexpress.com"]) {
+      const holder = await db.addUser({ email });
+      await placeholderFor({ id: holder.id, email: FRY });
+    }
+
+    await expect(provider.signIn()).rejects.toThrow("more than one account");
+
+    expect(await db.User.count()).toBe(2);
+    streamed({ detail: { authMethod: "ldap", reason: "address held by two accounts" } });
+  });
+
+  test("through a provider with no identifier is refused before any lookup", async () => {
+    const findOne = vi.spyOn(db.Identity, "findOne");
+
+    await expect(provider.signIn({ providerUid: "" })).rejects.toThrow(
+      authProvider.NO_PROVIDER_UID_REFUSAL,
+    );
+
+    expect(findOne).not.toHaveBeenCalled();
+    expect(await db.User.count()).toBe(0);
+  });
+});
+
+describe("a login whose sign-in is removed while it runs", () => {
+  const removeOnceRead = (
+    remove: (identityId: number, transaction: Transaction) => Promise<unknown>,
+  ) => {
+    const findByPk = db.Identity.findByPk.bind(db.Identity);
+    return vi
+      .spyOn(db.Identity, "findByPk")
+      .mockImplementationOnce(async (id: any, options: any) => {
+        const read = await findByPk(id, options);
+        await remove(id, options.transaction);
+        return read;
+      });
+  };
+
+  test("is refused and opens no session when the sign-in is gone by the time it records the login", async () => {
+    await knownAccount(FRY, USER);
+    removeOnceRead((id, transaction) => db.Identity.destroy({ where: { id }, transaction }));
+
+    await expect(provider.signIn()).rejects.toThrow(
+      "This sign-in was removed from its account while you signed in. Sign in again.",
+    );
+
+    expect(await sessions()).toBe(0);
     expect(setCookie).not.toHaveBeenCalled();
-    expect(await entries()).toEqual([]);
-    expect(auditLogger.info).toHaveBeenCalledWith(
-      expect.objectContaining({
-        action: "auth.login",
-        outcome: "denied",
-        detail: { authMethod: "ldap", reason: "sign-in method mismatch" },
+    streamed({
+      action: "auth.login",
+      outcome: "denied",
+      detail: expect.objectContaining({ reason: "sign-in removed during login" }),
+    });
+  });
+
+  test.runIf(ON_POSTGRES)(
+    "is refused when a removal from another request commits between its read and its write",
+    async () => {
+      const { removeIdentity } = await import("../../../server/auth/identityRemoval");
+      const fry = await knownAccount(FRY, USER);
+      await withLocalPassword(fry);
+      const by = { userId: fry.id, asAdmin: false };
+      removeOnceRead((identityId) =>
+        db.inTransaction((transaction) =>
+          removeIdentity(by, { userId: fry.id, identityId }, stored.config, transaction),
+        ),
+      );
+
+      await expect(provider.signIn()).rejects.toThrow("removed from its account");
+
+      expect(await sessions()).toBe(0);
+      expect(await db.Identity.count({ where: { UserId: fry.id, kind: "ldap" } })).toBe(0);
+    },
+  );
+});
+
+describe.each([
+  {
+    type: "github",
+    key: "583231",
+    user: { id: 583231, login: "fry", name: "Philip Fry" },
+    emails: (primary: { email: string; verified: boolean }[]) =>
+      primary.map(({ email, verified }) => ({ email, verified, primary: true })),
+  },
+  {
+    type: "bitbucket",
+    key: "{3e1a7c2b-5d0f-4b8e-9a61-2c7f0d4e8b19}",
+    user: { uuid: "{3e1a7c2b-5d0f-4b8e-9a61-2c7f0d4e8b19}", display_name: "Philip Fry" },
+    emails: (primary: { email: string; verified: boolean }[]) => ({
+      values: primary.map(({ email, verified }) => ({
+        email,
+        is_confirmed: verified,
+        is_primary: true,
+      })),
+    }),
+  },
+])("a $type login", ({ type, key, user, emails }) => {
+  const uid = `uid-${type}`;
+  let reported: { email: string; verified: boolean }[] = [];
+
+  beforeEach(() => {
+    stored.config = authConfig([LDAP, { kind: "oauth", uid }]) as Record<string, unknown>;
+    reported = [{ email: FRY, verified: false }];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) => {
+        const body = url.includes("access_token")
+          ? { access_token: "t" }
+          : url.endsWith("/emails")
+            ? emails(reported)
+            : user;
+        return Promise.resolve(new Response(JSON.stringify(body)));
       }),
     );
   });
 
-  const readBeforeAnotherLoginRemovedThePassword = async () => {
-    const readWithThePassword = await account("fry@planetexpress.com", USER, LOCAL_PASSWORD);
-    await User.update({ password: null, salt: null } as any, {
-      where: { id: readWithThePassword.id },
+  const signIn = async (requireVerifiedEmail: boolean) => {
+    const { OAuthAuthProvider } = await import("../../../server/auth/oauthAuthProvider");
+    const oauth = new OAuthAuthProvider({
+      id: "1",
+      uid,
+      label: type,
+      providerType: type,
+      groupMappings: "",
+      requireVerifiedEmail,
+      createAccounts: true,
+    } as any);
+    await oauth.init();
+    return oauth.handleCallback({
+      ...request(),
+      path: "/api/auth/callback?code=c&state=S",
+      context: { auth: { state: "S" } },
     });
-    vi.spyOn(User, "findOne").mockResolvedValueOnce(readWithThePassword);
-    return readWithThePassword;
   };
 
-  test("follows the failure policy when another login removed the password after this one read it", async () => {
-    settings.failurePolicy = "available";
-    const fry = await readBeforeAnotherLoginRemovedThePassword();
-    entryCannotBeWritten();
+  test("signs in with no verified primary address when its key is already known", async () => {
+    const fry = await db.addUser({ email: FRY, UserRoleId: USER });
+    await db.Identity.create({ UserId: fry.id, kind: "oauth", providerUid: uid, externalKey: key });
 
-    const { user } = await provider.signIn("fry@planetexpress.com", USER);
+    const { user } = await signIn(true);
 
-    expect(user.password).toBeNull();
-    expect(await Session.count({ where: { UserId: fry.id } })).toBe(1);
-    expect(setCookie).toHaveBeenCalledTimes(1);
+    expect(user.id).toBe(fry.id);
   });
 
-  test("under strict is refused when another login removed the password after this one read it", async () => {
-    await readBeforeAnotherLoginRemovedThePassword();
-    entryCannotBeWritten();
+  test.each([true, false])(
+    "with no verified primary address and an unknown key is refused and creates nothing, with the setting %s",
+    async (requireVerifiedEmail) => {
+      await expect(signIn(requireVerifiedEmail)).rejects.toThrow("no email address");
 
-    await expect(provider.signIn("fry@planetexpress.com", USER)).rejects.toMatchObject({
-      statusCode: 503,
-    });
-
-    expect(await Session.count()).toBe(0);
-    expect(setCookie).not.toHaveBeenCalled();
-  });
-
-  test("says the account no longer exists when it was deleted after another login removed its password", async () => {
-    const fry = await readBeforeAnotherLoginRemovedThePassword();
-    const commit = Transaction.prototype.commit;
-    vi.spyOn(Transaction.prototype, "commit").mockImplementationOnce(async function (
-      this: Transaction,
-    ) {
-      await commit.call(this);
-      await User.destroy({ where: { id: fry.id } });
-    });
-
-    await expect(provider.signIn("fry@planetexpress.com", USER)).rejects.toThrow(
-      "This account no longer exists.",
-    );
-
-    expect(await Session.count()).toBe(0);
-    expect(setCookie).not.toHaveBeenCalled();
-  });
-});
-
-test("a login whose profile has no email address is refused on the stream only", async () => {
-  await expect(provider.signIn("", USER)).rejects.toThrow("no email address");
-
-  expect(await entries()).toEqual([]);
-  expect(auditLogger.info).toHaveBeenCalledWith(
-    expect.objectContaining({
-      action: "auth.login",
-      outcome: "denied",
-      detail: { authMethod: "ldap", reason: "profile has no email address" },
-    }),
+      expect(await db.User.count()).toBe(0);
+      expect(await db.Identity.count()).toBe(0);
+      expect(await sessions()).toBe(0);
+    },
   );
-});
 
-test("a login through another method than the account's is refused on the stream only", async () => {
-  await account("fry@planetexpress.com", USER, { creationMethod: "oidc" });
+  test("with no verified primary address never connects to the account holding that address", async () => {
+    await db.addUser({ email: FRY });
 
-  await expect(provider.signIn("fry@planetexpress.com", USER)).rejects.toThrow("signs in with");
+    await expect(signIn(false)).rejects.toThrow("no email address");
 
-  expect(await entries()).toEqual([]);
-  expect(auditLogger.info).toHaveBeenCalledWith(
-    expect.objectContaining({ action: "auth.login", outcome: "denied", stored: false }),
-  );
+    expect(await db.Identity.count()).toBe(0);
+  });
+
+  test("with a verified primary address creates the account on a first login", async () => {
+    reported = [{ email: FRY, verified: true }];
+
+    const { user } = await signIn(true);
+
+    expect(user.email).toBe(FRY);
+    expect(await db.Identity.findAll({ where: { UserId: user.id } })).toMatchObject([
+      { kind: "oauth", providerUid: uid, externalKey: key },
+    ]);
+  });
 });

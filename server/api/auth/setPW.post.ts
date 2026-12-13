@@ -1,12 +1,10 @@
-import { DateTime } from "luxon";
-import { Token, User } from "../../../db/models";
-import { generateSalt, hashPassword } from "~/server/utils/hash";
+import { Identity, Token, User } from "../../../db/models";
 import { getPasswordViolations } from "~/server/utils/password";
-import { accountMethod } from "~/server/auth/signInMethod";
-import { SIGN_IN_METHOD_LABELS } from "~/types/auth";
+import { setLocalPassword } from "~/server/auth/localLogin";
 import { audit } from "~/server/audit/audit";
 import { tokenAuditTarget } from "~/server/utils/token";
 import { SessionService } from "~/server/auth/sessionService";
+import { assertCallerStillAdmin, lockAccountForCaller } from "~/server/auth/accountLock";
 
 const sessionService = new SessionService();
 
@@ -40,13 +38,6 @@ export default defineEventHandler(async (event) => {
     });
   }
 
-  if (accountMethod(user) !== "local") {
-    throw createError({
-      statusCode: 400,
-      statusMessage: `This account signs in with ${SIGN_IN_METHOD_LABELS[accountMethod(user)]}. Change its sign-in method to Local before setting a password.`,
-    });
-  }
-
   const violations = await getPasswordViolations(body.password);
   if (violations.length > 0) {
     logger.info({
@@ -60,17 +51,21 @@ export default defineEventHandler(async (event) => {
     });
   }
 
-  if (user.salt === null) {
-    user.salt = generateSalt();
-  }
-
-  user.password = hashPassword(body.password, user.salt, SECRET_KEY);
-  const now = DateTime.now().toISO();
-  user.passwordChangedAt = now;
-  user.lastUpdate = now;
-
   await sequelize.transaction(async (transaction) => {
-    await user.save({ transaction });
+    await lockAccountForCaller(event, checkResult.user, user.id, transaction);
+    const localIdentity = await Identity.findOne({
+      where: { UserId: user.id, kind: "local" },
+      transaction,
+      lock: transaction.LOCK.UPDATE,
+    });
+    if (!isAdmin && !localIdentity) {
+      throw createError({
+        statusCode: 401,
+        statusMessage: "Only an Admin can give this account a password.",
+      });
+    }
+    if (!isSelf || !localIdentity) await assertCallerStillAdmin(checkResult.user, transaction);
+    const { created } = await setLocalPassword(user.id, body.password, SECRET_KEY, transaction);
     const revokeAccess = body.revokeAccess === true;
     if (revokeAccess && isSelf) {
       await sessionService.deleteOtherSessionsForUser(event, user.id, transaction);
@@ -92,6 +87,7 @@ export default defineEventHandler(async (event) => {
         action: "user.password.set",
         outcome: "success",
         target: { type: "User", id: user.id, label: user.email, affectedUserId: user.id },
+        detail: { localIdentityCreated: created },
       },
       transaction,
     );
