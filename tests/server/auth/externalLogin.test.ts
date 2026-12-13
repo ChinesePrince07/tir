@@ -159,6 +159,29 @@ describe("a login whose provider and key resolve to an Identity", () => {
     });
   });
 
+  test("is refused and changes nothing when its row was reset and rebound at another provider with the same key text after the lookup", async () => {
+    const user = await db.addUser({ email: "ann@test" });
+    const rebound = {
+      kind: "ldap",
+      providerUid: LDAP.uid,
+      externalKey: "shared-key",
+      boundAt: NOW,
+      claimName: "Right Person",
+    };
+    const identity = await placeholderFor(user, {
+      pinnedProviderUids: [OIDC.uid, LDAP.uid],
+      ...rebound,
+    });
+    const staleLookup = { id: identity.id, UserId: user.id } as any;
+    vi.spyOn(db.Identity, "findOne").mockResolvedValueOnce(staleLookup);
+
+    await expect(signIn(oidcLogin({ externalKey: "shared-key", name: "Wrong" }))).rejects.toThrow(
+      externalLogin.SignInRemovedError,
+    );
+    const stored = await db.Identity.findByPk(identity.id, { rejectOnEmpty: true });
+    expect(stored).toMatchObject({ ...rebound, lastLogin: null });
+  });
+
   test("stores the reported name and groups and leaves the account's name alone", async () => {
     const user = await db.addUser({ email: "ann@test" });
     const identity = await boundIdentityFor(user);
@@ -246,7 +269,9 @@ describe("a login that binds a placeholder", () => {
 
   test("does not bind a key that a reset cleared", async () => {
     const user = await db.addUser({ email: "ann@test" });
-    const placeholder = await placeholderFor(user, { rejectedKeys: ["sub-1"] });
+    const placeholder = await placeholderFor(user, {
+      rejectedKeys: [{ providerUid: OIDC.uid, externalKey: "sub-1" }],
+    });
     const before = await counts();
 
     expect(await signIn(oidcLogin())).toEqual({ outcome: "connectRequired", userId: user.id });
@@ -702,7 +727,7 @@ describe("loadLoginFacts", () => {
     await db.addUser({ email: "bystander@test" });
     const unbound = await placeholderFor(holder, {
       placeholderEmail: "ann@test",
-      rejectedKeys: ["sub-old"],
+      rejectedKeys: [{ providerUid: OIDC.uid, externalKey: "sub-old" }],
     });
     const bound = await placeholderFor(holder, {
       placeholderEmail: "second@test",
@@ -723,7 +748,7 @@ describe("loadLoginFacts", () => {
         placeholderEmail: "ann@test",
         externalKey: null,
         pinnedProviderUids: [OIDC.uid],
-        rejectedKeys: ["sub-old"],
+        rejectedKeys: [{ providerUid: OIDC.uid, externalKey: "sub-old" }],
       },
       {
         id: bound.id,

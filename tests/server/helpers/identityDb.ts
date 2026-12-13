@@ -115,7 +115,7 @@ export async function openIdentityDb() {
   vi.stubGlobal("sequelize", sequelize);
   await migrate(sequelize);
   blankMissingTimestampsLikeTheGlobalHook(sequelize);
-  const { AuditLog, ConnectIntent, Identity, PendingConnect, Session, User, UserRole } =
+  const { AuditLog, ConnectIntent, Identity, PendingConnect, Session, Token, User, UserRole } =
     await import("../../../db/models");
 
   let nextUser = 0;
@@ -139,6 +139,7 @@ export async function openIdentityDb() {
     Identity,
     PendingConnect,
     Session,
+    Token,
     User,
     UserRole,
     dialect: sequelize.getDialect(),
@@ -148,6 +149,9 @@ export async function openIdentityDb() {
     async addAuditAndSessionTables() {
       await createAuditLog({ context: sequelize });
       await Session.sync();
+    },
+    async addTokenTable() {
+      await Token.sync();
     },
     async addConnectTables() {
       await createPendingConnects({ context: sequelize });
@@ -174,6 +178,24 @@ export async function openIdentityDb() {
 }
 
 export type IdentityDb = Awaited<ReturnType<typeof openIdentityDb>>;
+
+export async function previewedBind(db: IdentityDb, identityId: number, transaction?: Transaction) {
+  const identity = await db.Identity.findByPk(identityId, { transaction });
+  const boundAt = Date.parse(identity?.boundAt ?? "");
+  const owned = await db.Identity.findAll({
+    where: { UserId: identity?.UserId ?? -1 },
+    attributes: ["id", "providerUid", "externalKey", "creationDate"],
+    transaction,
+  });
+  return {
+    providerUid: identity?.providerUid as string,
+    externalKey: identity?.externalKey as string,
+    boundAt: identity?.boundAt as string,
+    addedSinceBind: owned
+      .filter((other) => other.id !== identityId && Date.parse(other.creationDate) >= boundAt)
+      .map(({ id, providerUid, externalKey }) => ({ id, providerUid, externalKey })),
+  };
+}
 
 export async function untilALockIsAwaited(
   db: IdentityDb,

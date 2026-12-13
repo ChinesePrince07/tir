@@ -2,6 +2,7 @@ import { DateTime } from "luxon";
 import { Op, type Transaction } from "sequelize";
 import { Identity, User } from "../../db/models";
 import { utcNow } from "../../db/utcNow";
+import { lockAccount } from "./accountLock";
 import { demotionLocksOut, type SignInAvailability } from "./identityGuard";
 import { loadAdmins } from "./identityGuardState";
 import {
@@ -176,7 +177,7 @@ async function recordLogin(
 ): Promise<void> {
   const recorded = { ...loginClaims(login), lastLogin: utcNow() };
   const [changed] = await Identity.update(recorded, {
-    where: { id: identity.id, externalKey: login.externalKey },
+    where: { id: identity.id, providerUid: login.providerUid, externalKey: login.externalKey },
     transaction,
   });
   if (changed !== 1) throw new SignInRemovedError(identity.id);
@@ -211,6 +212,18 @@ async function syncRole(
   return { from, to, demotionKept: false };
 }
 
+async function knownIdentity(
+  identityId: number,
+  login: ExternalLogin,
+  transaction: Transaction,
+): Promise<Identity> {
+  const identity = await Identity.findByPk(identityId, { transaction });
+  const sameBinding =
+    identity?.providerUid === login.providerUid && identity.externalKey === login.externalKey;
+  if (!identity || !sameBinding) throw new SignInRemovedError(identityId);
+  return identity;
+}
+
 function identityOf(
   decision: Extract<LoginDecision, { outcome: "known" | "bind" | "create" }>,
   login: ExternalLoginProfile,
@@ -218,7 +231,7 @@ function identityOf(
 ): Promise<Identity> {
   if (decision.outcome === "create") return createAccount(login, decision.email, transaction);
   if (decision.outcome === "bind") return bindPlaceholder(decision.identityId, login, transaction);
-  return Identity.findByPk(decision.identityId, { transaction, rejectOnEmpty: true });
+  return knownIdentity(decision.identityId, login, transaction);
 }
 
 export async function signInExternal(
@@ -235,6 +248,7 @@ export async function signInExternal(
     }
   }
 
+  if (decision.outcome !== "create") await lockAccount(decision.userId, transaction);
   const identity = await identityOf(decision, login, transaction);
   await recordLogin(identity, login, transaction);
 

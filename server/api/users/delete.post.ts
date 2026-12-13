@@ -4,6 +4,7 @@ import { LOCKOUT_REFUSAL } from "~/server/auth/identityGuard";
 import { changeLocksOut } from "~/server/auth/identityGuardState";
 import { loadAuthConfig } from "~/server/utils/config/authConfig";
 import { withLockoutGuardLock } from "~/server/auth/lockoutGuardLock";
+import { auditLostAdminRole, lockAccountForAdmin } from "~/server/auth/accountLock";
 import { audit } from "~/server/audit/audit";
 import { tokenAuditTarget } from "~/server/utils/token";
 
@@ -39,7 +40,8 @@ export default defineEventHandler(async (event) => {
     }
 
     await sequelize.transaction(async (transaction) => {
-      const account = await User.findByPk(user.id, { transaction, lock: transaction.LOCK.UPDATE });
+      await lockAccountForAdmin(event, checkResult.user, user.id, transaction);
+      const account = await User.findByPk(user.id, { transaction });
       if (!account) throw createError({ statusCode: 404, statusMessage: "User not found." });
       const identities = await Identity.findAll({ where: { UserId: user.id }, transaction });
       await sessionService.deleteSessionsForUser(user.id, transaction);
@@ -84,6 +86,6 @@ export default defineEventHandler(async (event) => {
         );
       }
     });
-  });
+  }).catch((error) => auditLostAdminRole(event, error, { action: "user.delete", target }));
   return { success: 1 };
 });

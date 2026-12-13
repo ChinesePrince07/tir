@@ -356,13 +356,23 @@
                                                     class="flex items-center justify-between py-1"
                                                   >
                                                     <span>{{ identityLine(identity) }}</span>
-                                                    <button
-                                                      type="button"
-                                                      class="ml-4 text-sm font-semibold text-red-600 hover:text-red-500"
-                                                      @click="removingIdentity = identity"
-                                                    >
-                                                      Remove
-                                                    </button>
+                                                    <span class="flex shrink-0">
+                                                      <button
+                                                        v-if="identity.placeholder && identity.bound"
+                                                        type="button"
+                                                        class="ml-4 text-sm font-semibold text-red-600 hover:text-red-500"
+                                                        @click="openReset(identity)"
+                                                      >
+                                                        Reset
+                                                      </button>
+                                                      <button
+                                                        type="button"
+                                                        class="ml-4 text-sm font-semibold text-red-600 hover:text-red-500"
+                                                        @click="removingIdentity = identity"
+                                                      >
+                                                        Remove
+                                                      </button>
+                                                    </span>
                                                   </li>
                                                 </ul>
                                                 <ModalDialog
@@ -380,6 +390,92 @@
                                                   @confirm="removeSignIn"
                                                   @cancel="removingIdentity = null"
                                                 />
+                                                <ModalDialog
+                                                  :show="resettingIdentity !== null"
+                                                  title="Reset this sign-in?"
+                                                  confirm-text="Reset"
+                                                  busy-text="Resetting..."
+                                                  :busy="resetBusy"
+                                                  :disabled="!resetPreviewShown"
+                                                  danger
+                                                  @confirm="resetSignIn"
+                                                  @cancel="closeReset"
+                                                >
+                                                  <div
+                                                    class="space-y-2 text-sm text-gray-600 dark:text-gray-300"
+                                                    data-testid="reset-preview"
+                                                    :data-state="resetPreviewState"
+                                                  >
+                                                    <p v-if="resetPreviewState === 'loading'">
+                                                      Checking what the reset will do...
+                                                    </p>
+                                                    <p v-else-if="resetRefusal" class="font-semibold text-red-600">
+                                                      {{ resetRefusal }}
+                                                    </p>
+                                                    <template v-else-if="resetPreview">
+                                                      <p>
+                                                        {{ signInName(resettingIdentity) }} first connected to this
+                                                        account on {{ shownTime(resetPreview.boundAt) }} with the login
+                                                        {{ resetPreview.externalKey }}.
+                                                      </p>
+                                                      <p>
+                                                        The reset disconnects that login and ends every session of this
+                                                        account. That login can never connect to this sign-in again.
+                                                      </p>
+                                                      <p v-if="resetPreview.pinnedProviderLabels.length">
+                                                        The next sign-in through
+                                                        {{ resetPreview.pinnedProviderLabels.join(" or ") }} with the
+                                                        address {{ resetPreview.placeholderEmail }} connects it.
+                                                      </p>
+                                                    </template>
+                                                    <div v-if="resetKeepable.length">
+                                                      <p>
+                                                        Sign-ins added since this sign-in first connected are removed
+                                                        unless you keep them:
+                                                      </p>
+                                                      <label
+                                                        v-for="added in resetKeepable"
+                                                        :key="added.id"
+                                                        class="mt-1 flex items-center gap-2"
+                                                      >
+                                                        <input
+                                                          v-model="resetKeepIds"
+                                                          type="checkbox"
+                                                          :value="added.id"
+                                                          :disabled="resetBusy"
+                                                          class="size-4 rounded border-gray-300 text-indigo-600"
+                                                          @change="loadResetPreview"
+                                                        />
+                                                        Keep {{ addedSignInName(added) }}, added
+                                                        {{ shownTime(added.creationDate) }},
+                                                        {{ addedSignInBinding(added) }}
+                                                      </label>
+                                                    </div>
+                                                    <template v-if="resetPreviewShown">
+                                                      <p v-if="resetPreview.passwordsCleared">
+                                                        The password set since then is cleared. The account cannot sign
+                                                        in with a password until a new one is set.
+                                                      </p>
+                                                      <p v-if="resetPreview.tokensRevoked.length">
+                                                        API tokens created since then are deleted:
+                                                        {{
+                                                          resetPreview.tokensRevoked
+                                                            .map((token) => token.name)
+                                                            .join(", ")
+                                                        }}.
+                                                      </p>
+                                                      <p>The account's role does not change.</p>
+                                                      <p v-if="!resetPreview.workingSignInAfter" class="font-semibold">
+                                                        After the reset this account has no working sign-in until one is
+                                                        added.
+                                                      </p>
+                                                      <p v-if="resetPreview.ownAccount" class="font-semibold">
+                                                        This is your own account. You are signed out when the reset is
+                                                        done.
+                                                      </p>
+                                                    </template>
+                                                  </div>
+                                                </ModalDialog>
                                               </template>
                                               <template v-if="edit === true">
                                                 <br />
@@ -839,6 +935,13 @@ const attachEmail = ref("");
 const editIdentities = ref([]);
 const removingIdentity = ref(null);
 const removingBusy = ref(false);
+const resettingIdentity = ref(null);
+const resetPreview = ref(null);
+const resetPreviewState = ref("idle");
+const resetRefusal = ref("");
+const resetKeepIds = ref([]);
+const resetKeepable = ref([]);
+const resetBusy = ref(false);
 const newRoleName = ref();
 const flag = ref(true);
 const editTimezoneName = ref();
@@ -920,20 +1023,144 @@ function signInName(identity) {
   return providerLabels ? `The ${kind} sign-in through ${providerLabels}` : `The ${kind} sign-in`;
 }
 
+function shownTime(value) {
+  return new Date(value).toLocaleString();
+}
+
+function addedSignInName(identity) {
+  const kind = IDENTITY_KIND_LABELS[identity.kind] ?? identity.kind;
+  return identity.providerLabels.length ? `${kind} (${identity.providerLabels.join(", ")})` : kind;
+}
+
+function addedSignInBinding(identity) {
+  return identity.externalKey
+    ? `connected to this account with the login ${identity.externalKey}`
+    : "waiting for the first sign-in";
+}
+
+const resetPreviewShown = computed(() => resetPreview.value !== null && resetPreviewState.value === "done");
+
+let latestResetPreview = 0;
+
+async function loadResetPreview() {
+  const identity = resettingIdentity.value;
+  if (!identity) return;
+  const request = ++latestResetPreview;
+  resetPreviewState.value = "loading";
+  resetRefusal.value = "";
+  const keep = resetKeepIds.value.join(",");
+  try {
+    const preview = await $fetch(`/api/users/${editId.value}/identities/${identity.id}/reset`, {
+      query: keep ? { keep } : {},
+    });
+    if (request !== latestResetPreview) return;
+    resetPreview.value = preview;
+    resetKeepable.value = preview.addedSinceBind.filter((added) => added.kind !== "local");
+  } catch (error) {
+    if (request !== latestResetPreview) return;
+    resetPreview.value = null;
+    resetRefusal.value = error?.data?.statusMessage || "Could not check what the reset will do.";
+    resetKeepable.value = error?.data?.data?.keepable ?? [];
+  }
+  resetPreviewState.value = "done";
+}
+
+function openReset(identity) {
+  resettingIdentity.value = identity;
+  resetKeepIds.value = [];
+  resetKeepable.value = [];
+  resetPreview.value = null;
+  loadResetPreview();
+}
+
+function closeReset() {
+  latestResetPreview++;
+  resettingIdentity.value = null;
+  resetPreview.value = null;
+  resetKeepable.value = [];
+  resetRefusal.value = "";
+  resetPreviewState.value = "idle";
+}
+
+function showResetChanged(message) {
+  latestResetPreview++;
+  resetPreview.value = null;
+  resetKeepable.value = [];
+  resetRefusal.value = message;
+  resetPreviewState.value = "done";
+}
+
+async function postReset(accountId, identityId, preview) {
+  try {
+    return await $fetch(`/api/users/${accountId}/identities/${identityId}/reset`, {
+      method: "POST",
+      body: {
+        keep: resetKeepIds.value,
+        providerUid: preview.providerUid,
+        externalKey: preview.externalKey,
+        boundAt: preview.boundAt,
+        addedSinceBind: preview.addedSinceBind.map(({ id, providerUid, externalKey }) => ({
+          id,
+          providerUid,
+          externalKey,
+        })),
+      },
+    });
+  } catch (error) {
+    if (error?.statusCode === 409) return { changed: true, message: error.data?.statusMessage };
+    alertsStore.reportError("Could not reset the sign-in", error);
+    return null;
+  }
+}
+
+async function reloadSignIns(accountId) {
+  try {
+    const identities = await $fetch(`/api/users/${accountId}/identities`);
+    if (editId.value === accountId) editIdentities.value = identities;
+  } catch (error) {
+    alertsStore.reportError("Could not reload the account's sign-ins", error);
+  }
+}
+
+async function resetSignIn() {
+  if (!resettingIdentity.value || !resetPreviewShown.value || resetBusy.value) return;
+  resetBusy.value = true;
+  const accountId = editId.value;
+  const identity = resettingIdentity.value;
+  const answer = await postReset(accountId, identity.id, resetPreview.value);
+  if (answer?.signedOut) {
+    location.assign("/");
+    return;
+  }
+  resetBusy.value = false;
+  if (answer?.changed) {
+    if (resettingIdentity.value === identity) showResetChanged(answer.message);
+    return;
+  }
+  if (resettingIdentity.value === identity) closeReset();
+  if (!answer) return;
+  notificationStore.addNotification({ type: "success", message: "The sign-in was reset." });
+  refreshNuxtData("userTableAPI");
+  await reloadSignIns(accountId);
+}
+
 async function removeSignIn() {
   if (!removingIdentity.value || removingBusy.value) return;
   removingBusy.value = true;
-  const identityId = removingIdentity.value.id;
+  const accountId = editId.value;
+  const removing = removingIdentity.value;
   try {
-    await $fetch(`/api/users/${editId.value}/identities/${identityId}`, { method: "DELETE" });
-    editIdentities.value = editIdentities.value.filter((identity) => identity.id !== identityId);
+    await $fetch(`/api/users/${accountId}/identities/${removing.id}`, { method: "DELETE" });
+    if (editId.value === accountId) {
+      editIdentities.value = editIdentities.value.filter((identity) => identity.id !== removing.id);
+    }
     notificationStore.addNotification({ type: "success", message: "The sign-in was removed." });
     refreshNuxtData("userTableAPI");
   } catch (error) {
     alertsStore.reportError("Could not remove the sign-in", error);
   } finally {
     removingBusy.value = false;
-    removingIdentity.value = null;
+    if (removingIdentity.value === removing) removingIdentity.value = null;
   }
 }
 
@@ -955,6 +1182,12 @@ async function deleteUser(UserId) {
 async function editUser() {
   const accountId = editId.value;
   const attachment = { providerUid: attachProviderUid.value, email: attachEmail.value };
+  const passwordSet = {
+    email: newEmail.value,
+    password: newReset.value,
+    confirm: newConfirm.value,
+    revokeAccess: deleteTokensOnReset.value,
+  };
   try {
     await $fetch("/api/users/edit", {
       method: "PUT",
@@ -980,25 +1213,21 @@ async function editUser() {
         attachEmail.value = "";
       }
     }
-    if (newReset.value && newConfirm.value && newReset.value === newConfirm.value) {
-      const pwData = {
-        email: newEmail.value,
-        password: newReset.value,
-      };
-      console.log("updating PW for:", pwData.email);
+    if (passwordSet.password && passwordSet.confirm && passwordSet.password === passwordSet.confirm) {
+      console.log("updating PW for:", passwordSet.email);
       await $fetch("/api/auth/setPW", {
         method: "POST",
         body: {
-          email: newEmail.value,
-          password: newReset.value,
-          revokeAccess: deleteTokensOnReset.value,
+          email: passwordSet.email,
+          password: passwordSet.password,
+          revokeAccess: passwordSet.revokeAccess,
         },
         headers: {
           "Content-Type": "application/json",
         },
       });
       console.log("The Password was updated successfully");
-    } else if (newReset.value || newConfirm.value) {
+    } else if (passwordSet.password || passwordSet.confirm) {
       console.log("PassWord do not match or are empty");
     }
     open.value = false;
